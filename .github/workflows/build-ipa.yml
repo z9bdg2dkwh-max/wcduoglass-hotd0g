@@ -1,0 +1,89 @@
+name: build-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodegen --version
+          xcodebuild -showsdks | grep -i ios || true
+          sw_vers
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          xcodebuild -list -project WCDuoGlass.xcodeproj
+
+      - name: Build (no signing)
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          xcodebuild \
+            -project WCDuoGlass.xcodeproj \
+            -target WCDuoGlass \
+            -sdk iphoneos \
+            -configuration Release \
+            SYMROOT="$PWD/out" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1
+          echo "xcodebuild_exit=$?"
+          tail -n 40 build.log
+          ls -R out | head -40
+
+      - name: Package IPA
+        if: steps.build.outcome == 'success'
+        run: |
+          set -e
+          APP=out/Release-iphoneos/WCDuoGlass.app
+          test -d "$APP"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP" Payload/
+          codesign --force --sign - --entitlements WCDuoGlass.entitlements --timestamp=none Payload/WCDuoGlass.app || echo "WARN: adhoc sign failed"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/WCDuoGlass.app/Info.plist
+          zip -qry WCDuoGlass.ipa Payload
+          ls -lh WCDuoGlass.ipa
+          echo "ok" > package.status
+
+      - name: Upload artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoGlass-ipa
+          path: WCDuoGlass.ipa
+
+      - name: Attach IPA to release
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "ipa-${{ github.run_number }}" WCDuoGlass.ipa \
+            --title "WCDuoGlass IPA build ${{ github.run_number }}" \
+            --notes "Unsigned IPA (adhoc-signed) built on GitHub Actions macOS runner."
+
+      - name: Publish build log on failure
+        if: steps.build.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          head -n 300 build.log > build-head.log 2>/dev/null || echo "no build.log" > build-head.log
+          gh release create "log-${{ github.run_number }}" build-head.log \
+            --title "build log ${{ github.run_number }}" \
+            --notes-file build-head.log || true
